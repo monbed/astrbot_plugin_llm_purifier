@@ -366,9 +366,11 @@ class LLMPurifierPlugin(Star):
     @filter.on_llm_response()
     async def on_llm_resp(self, event: AstrMessageEvent, resp: LLMResponse, *args):
         """
-        监听LLM回复，按配置移除思考过程、净化Markdown；
-        若含公式/表格等复杂格式，则保留 Markdown 并标记整段转图片发送
+        监听 LLM 回复，按配置移除思考过程、净化 Markdown；
+        复杂格式仅保留排版，是否转图或代发由发送前的消息链检测决定。
         """
+        # 同一事件可能经历多次主/子代理回复，不能沿用之前的发送标记。
+        event.set_extra(T2I_FLAG_KEY, False)
         if not resp or not resp.completion_text:
             return
         if not self._scope_allows(event):
@@ -382,16 +384,10 @@ class LLMPurifierPlugin(Star):
         else:
             no_thinking_text = original_text
 
-        # 2. 含公式/表格时不剥离 Markdown，改走官方文转图（保留排版供渲染）
-        rich_types = self.detect_rich_types(no_thinking_text)
-        if rich_types:
+        # 2. 复杂格式保留 Markdown；此处可能是子代理结果，不决定最终发送方式。
+        if self.detect_rich_types(no_thinking_text):
             if original_text != no_thinking_text:
                 resp.completion_text = no_thinking_text
-            event.set_extra(T2I_FLAG_KEY, True)
-            self._log_box(
-                "检测到复杂格式，保留 Markdown 并整段转图发送:",
-                [f"类型: {'、'.join(rich_types)}", f"原文: {self._preview(no_thinking_text)}"],
-            )
             return
 
         # 3. 再移除Markdown格式（可配置）
@@ -563,11 +559,13 @@ class LLMPurifierPlugin(Star):
     @filter.on_decorating_result(priority=10)
     async def on_decorating(self, event: AstrMessageEvent):
         """
-        发送前修饰：若本事件被标记为含公式/表格，优先交给官方机器人以 Markdown 主动发送
-        （需在配置中启用）；未代发、代发失败或配置为同时转图发送时，直接调用官方渲染接口
+        发送前修饰：按当前消息链重新检测复杂格式，不依赖中间代理回复的标记。
+        命中时优先交给官方机器人以 Markdown 主动发送（需在配置中启用）；
+        未代发、代发失败或配置为同时转图发送时，直接调用官方渲染接口
         （跟随 WebUI 可选的 t2i 模板）按配置的清晰度参数渲染，并替换消息链为图片。
         不走框架的 use_t2i 标记，以绕过其 t2i_word_threshold 字数阈值与写死的 quality=40。
         """
+        event.set_extra(T2I_FLAG_KEY, False)
         result = event.get_result()
         if not result or not result.chain:
             return
@@ -575,7 +573,12 @@ class LLMPurifierPlugin(Star):
         if not result.is_llm_result() or not self._scope_allows(event):
             return
 
-        if not event.get_extra(T2I_FLAG_KEY):
+        # 按消息链原有文本和空白拼接，不凭空插入换行或删除空白段。
+        # 子代理可共用事件，因此发送决策只使用这次检测的局部结果。
+        text = "".join(c.text for c in result.chain if isinstance(c, Plain) and c.text)
+        rich_types = self.detect_rich_types(text)
+        event.set_extra(T2I_FLAG_KEY, bool(rich_types))
+        if not rich_types:
             # 仅文本发送时做假 @ 转换；转图后 @ 无意义，不处理
             try:
                 await self._process_at(event, result)
@@ -583,10 +586,10 @@ class LLMPurifierPlugin(Star):
                 logger.warning(f"[LLM Purifier] 假 @ 转换失败，保留原文: {e}")
             return
 
-        texts = [c.text for c in result.chain if isinstance(c, Plain)]
-        text = "\n".join(t for t in texts if t and t.strip())
-        if not text:
-            return
+        self._log_box(
+            "检测到待发送回复含复杂格式，保留 Markdown 并处理:",
+            [f"类型: {'、'.join(rich_types)}", f"原文: {self._preview(text)}"],
+        )
         if await self._relay_to_official(event, text) and not self._relay_cfg().get(
             "also_send_image"
         ):
