@@ -352,6 +352,52 @@ class FinalResultTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._render_high_quality.assert_awaited_once_with(CODE)
         self.assertIsInstance(self.event.result.chain[0], Image)
 
+    async def test_plain_final_never_relays_even_with_both_delivery_modes_enabled(self):
+        self.plugin.config["official_relay"] = {
+            "enable": True,
+            "group_map": ["123456789:A44E8413A363E09453BD414E320D3494"],
+            "also_send_image": True,
+        }
+        await self.response(TABLE)
+        plain = Plain("主代理最终只回复普通文字。")
+        self.event.result = Result([plain])
+        self.event.set_extra(FLAG, True)
+        await self.plugin.on_decorating(self.event)
+        self.assertEqual(self.event.result.chain, [plain])
+        self.assertIs(self.event.get_extra(FLAG), False)
+        self.assert_not_sent()
+        self.plugin._process_at.assert_awaited_once()
+
+    async def test_late_child_hook_during_relay_cannot_change_local_decision(self):
+        async def relay(event, text):
+            self.assertEqual(text, TABLE)
+            await self.response(CODE)
+            return True
+
+        self.plugin._relay_to_official.side_effect = relay
+        extra = Image("attachment.png")
+        self.event.result = Result([Plain(TABLE), extra])
+        await self.plugin.on_decorating(self.event)
+        self.plugin._relay_to_official.assert_awaited_once_with(self.event, TABLE)
+        self.plugin._render_high_quality.assert_not_awaited()
+        self.assertEqual(self.event.result.chain, [extra])
+
+    async def test_reused_event_does_not_carry_flag_to_a_later_plain_result(self):
+        self.event.result = Result([Plain(TABLE)])
+        await self.plugin.on_decorating(self.event)
+        self.assertIs(self.event.get_extra(FLAG), True)
+        self.plugin._render_high_quality.reset_mock()
+        self.plugin._relay_to_official.reset_mock()
+        self.plugin._log_box.reset_mock()
+
+        plain = Plain("第二条只发文字。")
+        self.event.result = Result([plain])
+        await self.plugin.on_decorating(self.event)
+        self.assertEqual(self.event.result.chain, [plain])
+        self.assertIs(self.event.get_extra(FLAG), False)
+        self.assert_not_sent()
+        self.plugin._log_box.assert_not_called()
+
     async def test_detection_log_uses_current_sending_text_only(self):
         await self.response(TABLE)
         self.plugin._log_box.assert_not_called()
