@@ -1,6 +1,5 @@
 from astrbot.api.event import filter, AstrMessageEvent, MessageChain
 from astrbot.api.star import Context, Star
-from astrbot.api.provider import LLMResponse
 from astrbot.api.message_components import At, Image, Plain
 from astrbot.api.platform import MessageType
 from astrbot.api import logger, AstrBotConfig
@@ -25,8 +24,6 @@ CODE_BLOCK_PATTERN = re.compile(r"```[^\n]*\n[\s\S]*?```")
 HTML_TABLE_PATTERN = re.compile(r"<table[\s>]", re.IGNORECASE)
 # 嵌套列表检测：某行是缩进（≥2 空格或 Tab）的列表项，说明存在多级列表，剥离后层级会丢失
 NESTED_LIST_PATTERN = re.compile(r"^(?: {2,}|\t+)(?:[-*+]|\d+[.)])\s+\S", re.MULTILINE)
-
-T2I_FLAG_KEY = "llm_purifier_force_t2i"
 
 # 处理范围（参考 astrbot_plugin_meme_manager 的触发范围设计）
 SCOPE_CHAT_ONLY = "only_chat_llm"
@@ -363,45 +360,28 @@ class LLMPurifierPlugin(Star):
         """按配置检测文本中是否含有公式、表格、多行代码块或嵌套列表等剥离后难以阅读的格式"""
         return bool(self.detect_rich_types(text))
 
-    @filter.on_llm_response()
-    async def on_llm_resp(self, event: AstrMessageEvent, resp: LLMResponse, *args):
+    @staticmethod
+    def _plain_text(chain: list) -> str:
+        """把消息链里的文本段按换行拼成一段，忽略空白段。"""
+        texts = [c.text for c in chain if isinstance(c, Plain)]
+        return "\n".join(t for t in texts if t and t.strip())
+
+    @staticmethod
+    def _rewrite_plains(result, rewrite, first_only: bool = False) -> None:
+        """用 rewrite 改写消息链里的文本段（first_only 时只改第一段），结果为空时保留原文。
+
+        改写后的文本放进新的 Plain 和新的列表：原来的组件与 LLM 响应对象共用，不能原地修改。
         """
-        监听 LLM 回复，按配置移除思考过程、净化 Markdown；
-        复杂格式仅保留排版，是否转图或代发由发送前的消息链检测决定。
-        """
-        # 同一事件可能经历多次主/子代理回复，不能沿用之前的发送标记。
-        event.set_extra(T2I_FLAG_KEY, False)
-        if not resp or not resp.completion_text:
-            return
-        if not self._scope_allows(event):
-            return
-
-        original_text = resp.completion_text
-
-        # 1. 先移除思考过程（可配置，默认关闭）
-        if self._cfg("remove_thinking", False):
-            no_thinking_text = self.remove_thinking(original_text)
-        else:
-            no_thinking_text = original_text
-
-        # 2. 复杂格式保留 Markdown；此处可能是子代理结果，不决定最终发送方式。
-        if self.detect_rich_types(no_thinking_text):
-            if original_text != no_thinking_text:
-                resp.completion_text = no_thinking_text
-            return
-
-        # 3. 再移除Markdown格式（可配置）
-        if self._cfg("remove_markdown"):
-            cleaned_text = self.remove_markdown(no_thinking_text)
-        else:
-            cleaned_text = no_thinking_text
-        
-        if cleaned_text and original_text != cleaned_text:
-            resp.completion_text = cleaned_text
-            self._log_box(
-                "检测到特定格式并移除:",
-                [f"原文: {self._preview(original_text)}", f"处理: {self._preview(cleaned_text)}"],
-            )
+        chain = []
+        done = False
+        for comp in result.chain:
+            if not done and isinstance(comp, Plain) and comp.text and comp.text.strip():
+                text = rewrite(comp.text)
+                if text and text != comp.text:
+                    comp = Plain(text)
+                done = first_only
+            chain.append(comp)
+        result.chain = chain
 
     def _build_render_options(self) -> dict:
         """按配置组装渲染参数（透传给官方 t2i 渲染端点）"""
@@ -559,13 +539,15 @@ class LLMPurifierPlugin(Star):
     @filter.on_decorating_result(priority=10)
     async def on_decorating(self, event: AstrMessageEvent):
         """
-        发送前修饰：按当前消息链重新检测复杂格式，不依赖中间代理回复的标记。
-        命中时优先交给官方机器人以 Markdown 主动发送（需在配置中启用）；
-        未代发、代发失败或配置为同时转图发送时，直接调用官方渲染接口
+        发送前修饰：按配置移除思考过程、净化 Markdown；
+        若要发送的回复含公式/表格等复杂格式，则保留 Markdown，优先交给官方机器人以 Markdown 主动发送
+        （需在配置中启用）；未代发、代发失败或配置为同时转图发送时，直接调用官方渲染接口
         （跟随 WebUI 可选的 t2i 模板）按配置的清晰度参数渲染，并替换消息链为图片。
         不走框架的 use_t2i 标记，以绕过其 t2i_word_threshold 字数阈值与写死的 quality=40。
+
+        净化和转图都只在这里按实际要发送的内容处理，不放在 on_llm_response：
+        子代理的回复也会触发那个钩子，在那里改写会改动交还给主代理的内容。
         """
-        event.set_extra(T2I_FLAG_KEY, False)
         result = event.get_result()
         if not result or not result.chain:
             return
@@ -573,12 +555,25 @@ class LLMPurifierPlugin(Star):
         if not result.is_llm_result() or not self._scope_allows(event):
             return
 
-        # 按消息链原有文本和空白拼接，不凭空插入换行或删除空白段。
-        # 子代理可共用事件，因此发送决策只使用这次检测的局部结果。
-        text = "".join(c.text for c in result.chain if isinstance(c, Plain) and c.text)
+        original_text = self._plain_text(result.chain)
+
+        # 1. 先移除思考过程（可配置，默认关闭）；思考段落在回复开头，只看第一段文本
+        if self._cfg("remove_thinking", False):
+            self._rewrite_plains(result, self.remove_thinking, first_only=True)
+
+        # 2. 含公式/表格时不剥离 Markdown，保留排版供渲染
+        text = self._plain_text(result.chain)
         rich_types = self.detect_rich_types(text)
-        event.set_extra(T2I_FLAG_KEY, bool(rich_types))
         if not rich_types:
+            # 3. 纯文本回复再移除 Markdown 格式（可配置）
+            if self._cfg("remove_markdown"):
+                self._rewrite_plains(result, self.remove_markdown)
+            cleaned_text = self._plain_text(result.chain)
+            if cleaned_text != original_text:
+                self._log_box(
+                    "检测到特定格式并移除:",
+                    [f"原文: {self._preview(original_text)}", f"处理: {self._preview(cleaned_text)}"],
+                )
             # 仅文本发送时做假 @ 转换；转图后 @ 无意义，不处理
             try:
                 await self._process_at(event, result)
@@ -587,7 +582,7 @@ class LLMPurifierPlugin(Star):
             return
 
         self._log_box(
-            "检测到待发送回复含复杂格式，保留 Markdown 并处理:",
+            "检测到复杂格式，保留 Markdown 并整段转图发送:",
             [f"类型: {'、'.join(rich_types)}", f"原文: {self._preview(text)}"],
         )
         if await self._relay_to_official(event, text) and not self._relay_cfg().get(
